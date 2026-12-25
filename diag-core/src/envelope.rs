@@ -61,7 +61,9 @@ pub fn parse_container(raw: &[u8]) -> Result<Container, EnvelopeError> {
     let data_type = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let num_messages = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
 
-    let mut messages = Vec::with_capacity(num_messages as usize);
+    // Every message takes at least its 4-byte length prefix, so cap the
+    // reservation by what the buffer could hold: the count is device input.
+    let mut messages = Vec::with_capacity((num_messages as usize).min(raw.len() / 4));
     let mut offset = 8usize;
     for i in 0..num_messages {
         if offset + 4 > raw.len() {
@@ -75,14 +77,16 @@ pub fn parse_container(raw: &[u8]) -> Result<Container, EnvelopeError> {
             u32::from_le_bytes([raw[offset], raw[offset + 1], raw[offset + 2], raw[offset + 3]]);
         offset += 4;
 
-        let end = offset + len as usize;
-        if end > raw.len() {
+        // Compared this way round because `offset + len` can overflow a
+        // 32-bit usize, which is what the firmware target has.
+        if len as usize > raw.len() - offset {
             return Err(EnvelopeError::TruncatedMessage {
                 message_index: i as usize,
                 declared_len: len,
                 remaining: raw.len().saturating_sub(offset),
             });
         }
+        let end = offset + len as usize;
         messages.push(raw[offset..end].to_vec());
         offset = end;
     }
@@ -166,6 +170,27 @@ mod tests {
             Err(EnvelopeError::TruncatedMessage { message_index: 0, declared_len: 100, .. }) => {}
             other => panic!("expected TruncatedMessage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn huge_counts_and_lengths_are_truncation_errors_not_huge_allocations() {
+        let raw = header(DATA_TYPE_USER_SPACE, u32::MAX);
+        assert!(matches!(
+            parse_container(&raw),
+            Err(EnvelopeError::TruncatedMessage { message_index: 0, .. })
+        ));
+
+        let mut raw = header(DATA_TYPE_USER_SPACE, 1);
+        raw.extend_from_slice(&u32::MAX.to_le_bytes());
+        raw.extend_from_slice(b"data");
+        assert_eq!(
+            parse_container(&raw),
+            Err(EnvelopeError::TruncatedMessage {
+                message_index: 0,
+                declared_len: u32::MAX,
+                remaining: 4
+            })
+        );
     }
 
     #[test]

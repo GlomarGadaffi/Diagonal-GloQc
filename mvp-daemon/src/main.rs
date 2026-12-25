@@ -1,7 +1,7 @@
-//! MVP daemon: opens `/dev/diag`, configures maximal capture via
-//! `diag-core`, and serves a minimal status/control UI. MIT-licensed,
-//! independent of the vendored GPL daemon in `daemon/` — see
-//! spec/diag-protocol.md.
+//! MVP daemon: opens `/dev/diag`, configures capture via `diag-core`
+//! (every log code by default, see [`mask::MaskProfile`]), and serves a
+//! minimal status/control UI. MIT-licensed, independent of the vendored GPL
+//! daemon in `daemon/` — see spec/diag-protocol.md.
 
 mod device;
 mod pcap_export;
@@ -18,7 +18,7 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use diag_core::{archive, envelope, hdlc, heuristics, legacy_signalling, log, mask, nas, nas_ie, rrc};
+use diag_core::{archive, dispatch, envelope, hdlc, heuristics, log, mask, nas, nas_ie};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -45,6 +45,15 @@ struct CaptureState {
     bytes_captured: u64,
     messages_captured: u64,
     recording: bool,
+    /// Since daemon start: device reads whose container didn't parse, so
+    /// at least one message in them was lost.
+    unparsed_reads: u64,
+    /// Since daemon start: messages that failed HDLC decode, or claimed to
+    /// be Log messages but were too short for the header.
+    bad_messages: u64,
+    /// Messages the current (or last) recording failed to write, e.g.
+    /// because the disk is full.
+    archive_write_errors: u64,
     /// Running tally since daemon start, independent of recording
     /// start/stop — "what's this device actually emitting," not scoped
     /// to a single recording session.
@@ -65,6 +74,9 @@ struct Status {
     recording: bool,
     bytes_captured: u64,
     messages_captured: u64,
+    unparsed_reads: u64,
+    bad_messages: u64,
+    archive_write_errors: u64,
 }
 
 #[derive(Serialize)]
@@ -118,13 +130,17 @@ async fn main() -> io::Result<()> {
     let device_path = args.next().unwrap_or_else(|| "/dev/diag".to_string());
     let data_dir = PathBuf::from(args.next().unwrap_or_else(|| ".".to_string()));
     let port: u16 = args.next().and_then(|s| s.parse().ok()).unwrap_or(8080);
+    let profile: mask::MaskProfile = match args.next() {
+        Some(s) => s.parse().map_err(io::Error::other)?,
+        None => mask::MaskProfile::Full,
+    };
 
     std::fs::create_dir_all(&data_dir)?;
 
     eprintln!("opening {device_path}...");
     let mut dev = DiagDevice::open(&device_path).await?;
-    eprintln!("configuring maximal capture mask...");
-    configure_maximal_mask(&mut dev).await?;
+    eprintln!("configuring capture mask, profile {profile:?}...");
+    configure_mask(&mut dev, profile).await?;
     eprintln!("mask configured, starting capture loop.");
 
     let state = Arc::new(AppState {
@@ -133,6 +149,9 @@ async fn main() -> io::Result<()> {
             bytes_captured: 0,
             messages_captured: 0,
             recording: false,
+            unparsed_reads: 0,
+            bad_messages: 0,
+            archive_write_errors: 0,
             log_type_counts: HashMap::new(),
             detections: VecDeque::new(),
             identities: VecDeque::new(),
@@ -167,28 +186,45 @@ async fn main() -> io::Result<()> {
     Ok(())
 }
 
-/// Retrieves available log-code ranges, then enables every code in every
-/// range — maximal capture (spec §6), not a curated allowlist.
-async fn configure_maximal_mask(dev: &mut DiagDevice) -> io::Result<()> {
+/// Retrieves available log-code ranges, then sets each range's mask
+/// according to `profile` (spec §6). An equipment ID that can't be
+/// configured is reported and skipped, so the others still capture.
+async fn configure_mask(dev: &mut DiagDevice, profile: mask::MaskProfile) -> io::Result<()> {
     send_request(dev, &mask::retrieve_id_ranges_request_bytes()).await?;
-    let log_mask_sizes = loop {
+    let ranges = loop {
         if let Some(resp) = next_response(dev, mask::parse_retrieve_id_ranges_response).await? {
-            break resp.log_mask_sizes;
+            break resp.map_err(io::Error::other)?;
         }
     };
+    if ranges.status != 0 {
+        return Err(io::Error::other(format!(
+            "modem refused to report log code ranges (status {})",
+            ranges.status
+        )));
+    }
 
-    for (log_type, &bitsize) in log_mask_sizes.iter().enumerate() {
+    for (log_type, &bitsize) in ranges.log_mask_sizes.iter().enumerate() {
         if bitsize == 0 {
             continue;
         }
-        let req = mask::set_all_bits_mask_request_bytes(log_type as u32, bitsize);
-        send_request(dev, &req).await?;
-        loop {
-            if next_response(dev, mask::parse_set_mask_response).await?.is_some() {
-                break;
+        let req = match mask::set_mask_request_bytes(profile, log_type as u32, bitsize) {
+            Ok(req) => req,
+            Err(e) => {
+                eprintln!("log type {log_type} not configured: {e}");
+                continue;
             }
+        };
+        send_request(dev, &req).await?;
+        let result = loop {
+            if let Some(result) = next_response(dev, mask::parse_set_mask_response).await? {
+                break result;
+            }
+        };
+        match result {
+            Ok(0) => eprintln!("mask set for log type {log_type} (range of {bitsize} codes)"),
+            Ok(status) => eprintln!("modem rejected mask for log type {log_type} (status {status})"),
+            Err(e) => eprintln!("mask for log type {log_type} unconfirmed: {e}"),
         }
-        eprintln!("enabled logging for log type {log_type} ({bitsize} codes)");
     }
 
     Ok(())
@@ -227,6 +263,7 @@ async fn capture_loop(mut dev: DiagDevice, state: Arc<AppState>) -> io::Result<(
     loop {
         let raw = dev.read_raw().await?;
         let Ok(parsed) = envelope::parse_container(raw) else {
+            state.capture.lock().await.unparsed_reads += 1;
             continue;
         };
         if !parsed.is_user_space() {
@@ -236,12 +273,17 @@ async fn capture_loop(mut dev: DiagDevice, state: Arc<AppState>) -> io::Result<(
         let mut cap = state.capture.lock().await;
         for blob in &parsed.messages {
             let Ok(payload) = hdlc::decapsulate_one(blob) else {
+                cap.bad_messages += 1;
                 continue;
             };
-            // log::parse rejects non-Log (Response) messages too, so this
-            // also does what mask::is_log_message used to gate on here.
-            let Ok((header, body)) = log::parse(&payload) else {
-                continue;
+            let (header, body) = match log::parse(&payload) {
+                Ok(parsed) => parsed,
+                // A Response, not a Log message: nothing to capture.
+                Err(log::DecodeError::NotALogMessage) => continue,
+                Err(log::DecodeError::TooShort) => {
+                    cap.bad_messages += 1;
+                    continue;
+                }
             };
             cap.messages_captured += 1;
             cap.bytes_captured += payload.len() as u64;
@@ -267,7 +309,12 @@ async fn capture_loop(mut dev: DiagDevice, state: Arc<AppState>) -> io::Result<(
             if let Some(archive) = cap.archive.as_mut()
                 && let Err(e) = archive.write_raw(&payload)
             {
-                eprintln!("archive write failed: {e}");
+                // Logged once per recording: at full-mask rates a line per
+                // message would fill the same disk with log output.
+                if cap.archive_write_errors == 0 {
+                    eprintln!("archive write failed, counting further failures silently: {e}");
+                }
+                cap.archive_write_errors += 1;
             }
         }
     }
@@ -332,6 +379,9 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
         recording: cap.recording,
         bytes_captured: cap.bytes_captured,
         messages_captured: cap.messages_captured,
+        unparsed_reads: cap.unparsed_reads,
+        bad_messages: cap.bad_messages,
+        archive_write_errors: cap.archive_write_errors,
     })
 }
 
@@ -348,15 +398,6 @@ struct LogTypeCount {
     decoder_available: bool,
 }
 
-fn has_decoder(log_type: u16) -> bool {
-    log_type == 0xB0C0 // rrc::decode
-        || log_type == rrc::NR_RRC_OTA
-        || nas::is_nas_log_type(log_type)
-        || log_type == nas::UMTS_NAS_OTA
-        || legacy_signalling::is_legacy_signalling_log_type(log_type)
-        || log_type == 0x11EB // ip_traffic::decode
-}
-
 /// Running distribution of log_types seen since the daemon started,
 /// independent of recording start/stop — real observability without
 /// requiring a decoder for every type seen (most still don't have one).
@@ -368,7 +409,7 @@ async fn log_types(State(state): State<Arc<AppState>>) -> Json<Vec<LogTypeCount>
         .map(|(log_type, count)| LogTypeCount {
             log_type: format!("{log_type:#06x}"),
             count: *count,
-            decoder_available: has_decoder(*log_type),
+            decoder_available: dispatch::DECODED_LOG_TYPES.contains(log_type),
         })
         .collect();
     counts.sort_by(|a, b| b.count.cmp(&a.count));
@@ -403,6 +444,7 @@ async fn start_recording(State(state): State<Arc<AppState>>) -> impl IntoRespons
             cap.recording = true;
             cap.bytes_captured = 0;
             cap.messages_captured = 0;
+            cap.archive_write_errors = 0;
             (StatusCode::OK, "recording started")
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to create archive file"),
@@ -523,6 +565,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <dl>
   <dt>Messages captured</dt><dd id="messages">-</dd>
   <dt>Bytes captured</dt><dd id="bytes">-</dd>
+  <dt>Lost</dt><dd id="lost">-</dd>
 </dl>
 
 <h2>Detections</h2>
@@ -562,6 +605,8 @@ async function refresh() {
   el.className = 'status ' + (s.recording ? 'recording' : 'stopped');
   document.getElementById('messages').textContent = s.messages_captured;
   document.getElementById('bytes').textContent = s.bytes_captured;
+  document.getElementById('lost').textContent = s.unparsed_reads + ' unparsed reads, '
+    + s.bad_messages + ' bad messages, ' + s.archive_write_errors + ' failed writes';
 }
 async function refreshCaptures() {
   const r = await fetch('/api/captures');

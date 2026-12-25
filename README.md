@@ -62,6 +62,13 @@ Cross-compiling requires the `armv7-unknown-linux-musleabihf` Rust target
 (`rustup target add armv7-unknown-linux-musleabihf`); no external C
 cross-compiler needed, `rust-lld` handles it (see `.cargo/config.toml`).
 
+Usage: `mvp-daemon [device] [capture-dir] [port] [full|curated]`. The last
+argument is the log mask profile and defaults to `full`. `curated` requests
+only the log codes diag-core can decode, for a modem that wedges or resets
+under the full mask. There is no cap on capture size: a full mask produces far
+more data than a curated one, so watch free space. The status page counts
+reads and messages that could not be parsed or written.
+
 Deploying a built binary to a device is access-method-specific; `dist/`
 has an example payload manifest for the `orbic-toolkit`-style install flow.
 
