@@ -14,6 +14,26 @@
 
 use std::collections::HashMap;
 
+use crate::{legacy_signalling, nas, rrc};
+
+/// Log types some module in this crate has a decoder for. Not a claim
+/// about how confident that decoder is: `ip_traffic` (`0x11EB`) is here
+/// despite its own docs flagging it uncertain. Also the set the curated
+/// mask profile enables ([`crate::mask::MaskProfile::Curated`]).
+pub const DECODED_LOG_TYPES: [u16; 11] = [
+    0xB0C0, // rrc::decode
+    rrc::NR_RRC_OTA,
+    0xB0E2, // nas::decode, this and the next three
+    0xB0E3,
+    0xB0EC,
+    0xB0ED,
+    nas::UMTS_NAS_OTA,
+    legacy_signalling::WCDMA_SIGNALLING,
+    legacy_signalling::GSM_RR_SIGNALLING,
+    legacy_signalling::GPRS_MAC_SIGNALLING,
+    0x11EB, // ip_traffic::decode
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedBody {
     /// No decoder registered for this log-code — original bytes, untouched.

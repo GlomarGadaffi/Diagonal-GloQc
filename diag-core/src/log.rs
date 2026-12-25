@@ -72,7 +72,9 @@ pub fn total_length(header: &Header) -> usize {
 /// messages (e.g. a decompressed archive file), returning each
 /// (header, body) pair in order. Stops cleanly — not an error — at the
 /// end of the buffer or at the first message that doesn't fully fit
-/// (a truncated trailing message, e.g. a capture still being written to).
+/// (a truncated trailing message, e.g. a capture still being written to),
+/// or whose length field is too small to cover its own header, since
+/// there's no way to tell where the message after that one starts.
 pub fn walk(buf: &[u8]) -> Vec<(Header, &[u8])> {
     let mut out = Vec::new();
     let mut offset = 0;
@@ -85,8 +87,8 @@ pub fn walk(buf: &[u8]) -> Vec<(Header, &[u8])> {
             break;
         };
         let msg_len = total_length(&header);
-        if offset + msg_len > buf.len() {
-            break; // truncated trailing message
+        if msg_len < HEADER_LEN || offset + msg_len > buf.len() {
+            break;
         }
         let body = &buf[offset + HEADER_LEN..offset + msg_len];
         out.push((header, body));
@@ -197,5 +199,17 @@ mod tests {
     #[test]
     fn timestamp_advances_forward_with_larger_values() {
         assert!(to_unix_millis(1_000_000) > to_unix_millis(0));
+    }
+
+    #[test]
+    fn walk_stops_at_a_length_shorter_than_the_header_without_panicking() {
+        let mut buf = build(0, 0xB0C0, 1, &[1, 2, 3]);
+        let mut bad = build(0, 0x18A7, 2, &[]);
+        bad[2..4].copy_from_slice(&4u16.to_le_bytes()); // outer_length
+        buf.extend(bad);
+
+        let messages = walk(&buf);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0.log_type, 0xB0C0);
     }
 }

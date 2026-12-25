@@ -8,8 +8,8 @@ below is what's left.
 ## Done
 
 - **Maximal log mask.** `diag-core::mask` enables every log code the modem
-  reports as available, not a curated subset. No config-gated fallback to
-  a narrower mask exists yet (see Stability note below).
+  reports as available, not a curated subset. The daemon's `curated` mask
+  profile is the fallback to a narrower mask (see Stability note below).
 - **RRC OTA + plain NAS decode, pcap export.** `diag-core::rrc` / `nas` /
   `gsmtap` / `pcap`, tied together in `mvp-daemon::pcap_export`. Channel-type
   classification for RRC is a best-effort default, not verified: see

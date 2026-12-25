@@ -33,9 +33,13 @@ Two framing layers, handled separately:
 
 Logging is gated by a per-equipment-ID bitmask; nothing is captured by
 default. `retrieve_id_ranges_request_bytes` asks the modem which log-type
-ranges exist; `set_all_bits_mask_request_bytes` enables *every* code in a
-range: maximal capture by construction, not a curated allowlist. Response
-parsing (`parse_retrieve_id_ranges_response`, `parse_set_mask_response`) is
+ranges exist; `set_mask_request_bytes` then builds a mask sized to each
+reported range. The `full` profile (the default) enables *every* code in it.
+The `curated` profile enables only the codes diag-core has a decoder for
+(`dispatch::DECODED_LOG_TYPES`), as a fallback for a modem that wedges or
+resets under the full mask. Range sizes come from the device, so one above
+4096 (a log code has 12 item bits) is refused and that equipment ID is
+skipped with a log line. Response parsing (`parse_retrieve_id_ranges_response`, `parse_set_mask_response`) is
 just enough to complete the config handshake, not full protocol message
 dispatch, which is a separate concern (see Decode, below).
 
